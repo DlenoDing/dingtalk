@@ -132,6 +132,12 @@ LUA;
     protected $exceptionDedup = self::EXCEPTION_DEDUP_MESSAGE;
 
     /**
+     * 所有机器人都在限流时延迟重发的最多次数
+     * @var int
+     */
+    protected $busyRetries = 3;
+
+    /**
      * construct
      * @param string $configName
      */
@@ -179,7 +185,18 @@ LUA;
         //分组配置优先，其次全局配置，默认按消息原文
         $this->exceptionDedup = (string)($config['exception_dedup'] ?? config('dingtalk.exception_dedup', self::EXCEPTION_DEDUP_MESSAGE));
         $this->configs      = $config['configs'] ?? [];
-        $this->client       = new HttpClient();
+        //发送超时（秒）：分组配置优先，其次全局配置；钉钉挂起时不让发送协程一直等下去
+        $http               = array_replace(
+            ['timeout' => 5, 'connect_timeout' => 3],
+            (array) config('dingtalk.http', []),
+            (array) ($config['http'] ?? [])
+        );
+        $this->client       = new HttpClient([
+            'timeout'         => (float) $http['timeout'],
+            'connect_timeout' => (float) $http['connect_timeout'],
+        ]);
+        //所有机器人都在限流时，延迟 60 秒重发的最多次数；超过后丢弃并记日志
+        $this->busyRetries  = max(0, (int) ($config['busy_retries'] ?? config('dingtalk.busy_retries', 3)));
     }
 
     /**
@@ -603,7 +620,8 @@ LUA;
     protected function getHeader(ServerRequestInterface $request)
     {
         $headers      = $request->getHeaders();
-        $allowHeaders = config('app.ac_allow_headers', []);
+        //记录哪些请求头：app.log_headers（与 common-core 接口输出日志同一配置）
+        $allowHeaders = config('app.log_headers', []);
         array_walk(
             $allowHeaders,
             function (&$val) {
@@ -715,15 +733,20 @@ LUA;
     /**
      * @param array $msg
      */
-    protected function __sendMessage(array $msg)
+    protected function __sendMessage(array $msg, int $attempt = 0)
     {
         $config = $this->getConfig();
         if (empty($config)) {
-            //所有机器人都满了则延迟发送
+            //所有机器人都满了则延迟发送，最多重发 busyRetries 次
+            if ($attempt >= $this->busyRetries) {
+                //不记消息正文：正文可能带业务请求参数（手机号、卡号等）
+                $this->logger->error(sprintf('DingTalk Send Dropped: all robots are rate limited, retried %d times', $attempt));
+                return;
+            }
             $this->goRun(
-                function () use ($msg) {
+                function () use ($msg, $attempt) {
                     sleep(60);
-                    $this->__sendMessage($msg);
+                    $this->__sendMessage($msg, $attempt + 1);
                 }
             );
             return;
@@ -732,8 +755,16 @@ LUA;
         $secret    = $config['secret'];
         $token     = $config['token'];
         $sign      = urlencode(base64_encode(hash_hmac('sha256', $timestamp . "\n" . $secret, $secret, true)));
-        $response  = $this->client->post(sprintf($this->gateway, $token, $timestamp, $sign), ['json' => $msg]);
-        $result    = json_decode($response->getBody(), true);
+        try {
+            $response = $this->client->post(sprintf($this->gateway, $token, $timestamp, $sign), ['json' => $msg]);
+        } catch (\Throwable $e) {
+            //只记异常类名和状态码：Guzzle 的异常消息里带有含 access_token 的完整地址
+            $status = method_exists($e, 'getResponse') && $e->getResponse() ? $e->getResponse()->getStatusCode() : 0;
+            //不记消息正文：正文可能带业务请求参数（手机号、卡号等）
+            $this->logger->error(sprintf('DingTalk Send Error: %s status=%d', get_class($e), $status));
+            return;
+        }
+        $result    = json_decode((string) $response->getBody(), true);
         if (!isset($result['errcode']) || $result['errcode']) {
             $this->logger->error('DingTalk Send Fail:' . $this->toJson((array)$result));
             $this->logger->error('DingTalk Send Data:' . $this->toJson($msg));

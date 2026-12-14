@@ -20,13 +20,22 @@ return [
 ];
 ```
 
+## 发送超时与失败
+
+v3.2.1 起：
+
+- `http`（顶层，或分组内同名键覆盖）：发送请求的超时秒数，默认 `['timeout' => 5, 'connect_timeout' => 3]`（之前没有超时，钉钉挂起时发送协程会一直等）。
+- 发送时的网络错误、HTTP 错误在发送协程内捕获，错误日志只记异常类名和 HTTP 状态码，不记消息正文（正文可能带业务请求参数；Guzzle 的异常消息带有含 access_token 的地址，也不写日志），不再抛出到协程外。
+- 消息里附带的请求头取应用配置 `app.log_headers` 列出的头，再排除 `app.filter_headers`（与 common-core 接口输出日志同一配置；之前读 `app.ac_allow_headers`，已不再读取）。
+- `busy_retries`（顶层，或分组内同名键覆盖）：所有机器人都在限流时每 60 秒重发一次的最多次数，默认 3，超过后丢弃并记日志（只记重试次数，不记正文；之前无限重发）。
+
 ## 发布
 
 推送 `v*` tag 后，GitHub Actions 会自动创建 GitHub Release，并自动生成发布说明；同名 Release 已存在时跳过。Composer 包版本仍由 Git tag 决定，Packagist 自动收录。
 
 ```bash
-git tag v3.2.0
-git push origin v3.2.0
+git tag v3.2.1
+git push origin v3.2.1
 ```
 
 仅推送 `main` 不会自动生成版本号或触发 Release。本工作流不额外上传构建产物，源码 ZIP 由 GitHub 提供。
