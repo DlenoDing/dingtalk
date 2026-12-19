@@ -39,3 +39,20 @@ git push origin v3.2.1
 ```
 
 仅推送 `main` 不会自动生成版本号或触发 Release。本工作流不额外上传构建产物，源码 ZIP 由 GitHub 提供。
+
+## 排版、附加内容与同步发送
+
+v3.2.2 起（原有调用方式与返回值不变）：
+
+- 排版：`notice`、`exception` 的消息标题（钉钉会话列表与通知预览显示的一行）改为“通知：内容开头”“异常：描述开头”（之前固定为 Notice、Exception）；正文：消息内容（异常为描述）加粗单独成段，异常类名与位置为其下一行灰字；数据、请求头、请求参数逐项列出；主机、请求地址、IP 合成“请求”一节；各组之间以分隔线隔开，每项一行“灰色名称　值”；堆栈每帧一行，前 5 帧完整保留，之后连续的 vendor 调用折叠为一行，最多 15 行；时间与请求追踪合并为末尾一行灰色小字。`markdown` 的标题改为正文第一行（去掉 Markdown 标记，取不到时仍为 Markdown），请求追踪改为末尾灰色一行；`text` 改为空一行后附“请求追踪：…”（之前的 `> ** 请求追踪：**` 在钉钉中不能正确显示）。
+- 新增 `markdownWithTitle(string $title, string $markdown, $at = [], bool $wait = false, array $hide = [])`：`$title` 为会话列表与通知预览显示的标题，`$markdown` 为调用方排好版的正文；同一标题与正文按 `frequency` 去重。
+- `text`、`markdown`、`notice`、`exception` 末尾新增两个可选参数，不传与之前一致：
+  - `bool $wait = false`：为 `true` 时在当前协程同步发送，返回钉钉的实际结果——钉钉返回 `errcode` 为 0 才是 `true`；网络错误、钉钉报错、所有机器人都在限流时为 `false`（限流时不排队延迟重发，由调用方稍后重发）。不传时仍异步发送，交出即返回 `true`，不代表钉钉已收到。
+  - `array $hide = []`：要屏蔽的自动附加内容，传 `Robot::EXTRA_*` 常量组成的数组，不传或空数组即全部附加（与之前一致）。可屏蔽项：`EXTRA_APP` 应用与环境、`EXTRA_HOST` 主机地址、`EXTRA_URL` 请求地址、`EXTRA_IP` 请求 IP、`EXTRA_HEADERS` 请求头、`EXTRA_PARAMS` 请求参数、`EXTRA_TRACE` 请求追踪、`EXTRA_TIME` 消息或异常时间。`text`、`markdown`、`markdownWithTitle` 只自动附加请求追踪。异常的描述、类名、位置、堆栈不属于附加内容，始终保留。
+    ```php
+    Robot::get('core')->notice('退款失败，请人工核对', $data, [], true, [Robot::EXTRA_HEADERS, Robot::EXTRA_PARAMS]);
+    ```
+- 钉钉请求体上限为 20000 字节（超出返回 460101）：请求体改为中文不转义，正文超过上限时截断并注明“已截断”，保留末段（请求追踪等）。
+- 同步发送失败时释放该消息的去重占位，调用方随即重发不会被当作重复拦下；发送成功的消息仍按 `frequency` 去重。
+- 钉钉返回 130101（发送太快：单个机器人每分钟超过 20 条，随后限流 10 分钟）时，该机器人标记 10 分钟不用（Redis 可用时同步给其他进程），立即换同组其他机器人重发；同组都被限流时按“所有机器人都在限流”处理。多个进程或应用共用同一机器人、或未配置 Redis 只能按进程计数时，本地计数会低于钉钉的实际计数，靠这一步兜底。
+- 升级注意：继承 `Robot` 并重写 `text`、`markdown`、`notice`、`exception` 的子类，须同步加上 `bool $wait = false, array $hide = []` 两个参数（PHP 要求子类方法兼容父类签名）。受保护的 `ding`、`sendMessage`、`formatNotice`、`formatException`、`formatMessage` 签名不变；`__sendMessage` 改为 `__sendMessage(array $msg, int $attempt = 0, bool $wait = false): bool`，重写它的子类须同步修改；`BaseBot` 可调用方法新增 `markdownWithTitle`；新增受保护的 `formatNoticeBody`、`formatExceptionBody`、`requestContext`（参数 `array $hide = []`）、`appLabel`、`withFooter`、`summary`、`titleOf`、`field`、`quote`、`stackList`、`buildMessage`、`sendMessageAndWait`、`releaseFrequencyMsg`、`blockRobot`、`isRobotBlocked`。

@@ -33,6 +33,53 @@ class Robot
     const MSG_TYPE_NOTICE    = 1;
     const MSG_TYPE_EXCEPTION = 2;
 
+    /** 可屏蔽的自动附加内容（各发送方法的 $hide 参数）：应用与环境、主机地址、请求地址、请求 IP、请求头、请求参数、请求追踪、消息或异常时间。 */
+    const EXTRA_APP     = 'app';
+    const EXTRA_HOST    = 'host';
+    const EXTRA_URL     = 'url';
+    const EXTRA_IP      = 'ip';
+    const EXTRA_HEADERS = 'headers';
+    const EXTRA_PARAMS  = 'params';
+    const EXTRA_TRACE   = 'trace';
+    const EXTRA_TIME    = 'time';
+
+    /** 排在页脚、以灰色小字显示的项。 */
+    const FOOTER_KEYS = ['请求追踪', '消息时间', '异常时间'];
+
+    /** 合并到“请求”一节的项及其显示名。 */
+    const REQUEST_KEYS = ['主机地址' => '主机', '请求地址' => '地址', '请求IP' => 'IP'];
+
+    /** 各项的显示名（未列出的按原名显示）。 */
+    const FIELD_LABELS = ['数据内容' => '数据', '请求头部' => '请求头', '请求参数' => '请求参数', '堆栈信息' => '堆栈'];
+
+    /** 堆栈前几帧始终完整显示。 */
+    const STACK_KEEP = 5;
+
+    /** 堆栈最多显示的行数（前 STACK_KEEP 帧之后，连续的 vendor 调用折叠为一行）。 */
+    const STACK_LINES = 15;
+
+    /** 钉钉 Markdown 的行内换行（行尾两个空格）与分隔线。 */
+    const BR = '  ' . PHP_EOL;
+    const HR = PHP_EOL . PHP_EOL . '---' . PHP_EOL . PHP_EOL;
+
+    /** 钉钉请求体上限 20000 字节（超出返回 460101），留出余量。 */
+    const MAX_BODY_BYTES = 19000;
+
+    /** 正文超出上限被截断时的说明。 */
+    const TRUNCATED_NOTE = '…（内容超过钉钉 20000 字节上限，已截断）';
+
+    /** 钉钉返回“发送太快”（单个机器人每分钟超过 20 条）的错误码，此后该机器人被限流 10 分钟。 */
+    const ERRCODE_TOO_FAST = 130101;
+
+    /** 机器人被钉钉限流的秒数。 */
+    const ROBOT_BLOCK_SECONDS = 600;
+
+    //机器人被钉钉限流的标记
+    const ROBOT_BLOCK_CACHE_KEY = 'DING_TALK:BLOCK:ROBOT:';
+
+    //进程内记录的机器人限流截止时间(unix 秒):token => until
+    protected static $robotBlockedUntil = [];
+
     //异常消息去重方式：按异常消息原文（默认，兼容旧行为）
     const EXCEPTION_DEDUP_MESSAGE = 'message';
     //异常消息去重方式：按异常指纹（异常类 + code + 出错位置 + 去除变量后的消息）
@@ -214,26 +261,48 @@ LUA;
 
     /**
      * @param string $text
+     * @param bool $wait 为 true 时同步发送，返回钉钉的实际结果（errcode 为 0 才为 true；网络错误、钉钉报错、全部机器人限流为 false）；默认异步发送，交出即返回 true
+     * @param array $hide 要屏蔽的自动附加内容（self::EXTRA_* 常量），默认空数组即全部附加，与之前一致
      * @return bool
      */
-    public function text(string $text, $at = [])
+    public function text(string $text, $at = [], bool $wait = false, array $hide = [])
     {
-        if ($this->checkFrequencyMsg($text)) {
-            $text .= PHP_EOL . "> ** 请求追踪：**" . $this->getTraceId();
-            return $this->ding('Text', 'text', $text, $at);
+        $dedup = $text;
+        if ($this->checkFrequencyMsg($dedup)) {
+            if (!in_array(self::EXTRA_TRACE, $hide, true)) {
+                $text .= PHP_EOL . PHP_EOL . '请求追踪：' . $this->getTraceId();
+            }
+            return $this->send('Text', 'text', $text, $at, $wait, $dedup);
         }
         return false;
     }
 
     /**
      * @param string $markdown
+     * @param bool $wait 为 true 时同步发送，返回钉钉的实际结果（errcode 为 0 才为 true；网络错误、钉钉报错、全部机器人限流为 false）；默认异步发送，交出即返回 true
+     * @param array $hide 要屏蔽的自动附加内容（self::EXTRA_* 常量），默认空数组即全部附加，与之前一致
      * @return bool
      */
-    public function markdown(string $markdown, $at = [])
+    public function markdown(string $markdown, $at = [], bool $wait = false, array $hide = [])
     {
         if ($this->checkFrequencyMsg($markdown)) {
-            $markdown .= PHP_EOL . "> ** 请求追踪：**" . $this->getTraceId();
-            return $this->ding('Markdown', 'markdown', $markdown, $at);
+            return $this->send($this->titleOf($markdown), 'markdown', $this->withFooter($markdown, $hide), $at, $wait, $markdown);
+        }
+        return false;
+    }
+
+    /**
+     * 带标题的 Markdown 消息：$title 为钉钉会话列表与通知预览显示的标题，$markdown 为调用方排好版的正文。同一标题与正文按 frequency 去重。
+     * @param string $title
+     * @param string $markdown
+     * @param bool $wait 为 true 时同步发送，返回钉钉的实际结果（errcode 为 0 才为 true；网络错误、钉钉报错、全部机器人限流为 false）；默认异步发送，交出即返回 true
+     * @param array $hide 要屏蔽的自动附加内容（self::EXTRA_* 常量），默认空数组即全部附加，与之前一致
+     * @return bool
+     */
+    public function markdownWithTitle(string $title, string $markdown, $at = [], bool $wait = false, array $hide = [])
+    {
+        if ($this->checkFrequencyMsg($title . PHP_EOL . $markdown)) {
+            return $this->send($title, 'markdown', $this->withFooter($markdown, $hide), $at, $wait, $title . PHP_EOL . $markdown);
         }
         return false;
     }
@@ -241,12 +310,15 @@ LUA;
     /**
      * @param string $notice
      * @param array $data
+     * @param bool $wait 为 true 时同步发送，返回钉钉的实际结果（errcode 为 0 才为 true；网络错误、钉钉报错、全部机器人限流为 false）；默认异步发送，交出即返回 true
+     * @param array $hide 要屏蔽的自动附加内容（self::EXTRA_* 常量），默认空数组即全部附加，与之前一致
      * @return bool
      */
-    public function notice(string $notice, $data = [], $at = [])
+    public function notice(string $notice, $data = [], $at = [], bool $wait = false, array $hide = [])
     {
         if ($this->checkFrequencyMsg($notice)) {
-            return $this->ding('Notice', 'markdown', $this->formatNotice($notice, $data), $at);
+            $body = $hide ? $this->formatNoticeBody($notice, $data, $hide) : $this->formatNotice($notice, $data);
+            return $this->send($this->summary('通知', $notice), 'markdown', $body, $at, $wait, $notice);
         }
         return false;
     }
@@ -254,14 +326,44 @@ LUA;
     /**
      * @param \Throwable $e
      * @param array $data
+     * @param bool $wait 为 true 时同步发送，返回钉钉的实际结果（errcode 为 0 才为 true；网络错误、钉钉报错、全部机器人限流为 false）；默认异步发送，交出即返回 true
+     * @param array $hide 要屏蔽的自动附加内容（self::EXTRA_* 常量），默认空数组即全部附加，与之前一致
      * @return bool
      */
-    public function exception(\Throwable $e, $data = [], $at = [])
+    public function exception(\Throwable $e, $data = [], $at = [], bool $wait = false, array $hide = [])
     {
-        if ($this->checkFrequencyMsg($this->getExceptionFrequencyText($e))) {
-            return $this->ding('Exception', 'markdown', $this->formatException($e, $data), $at);
+        $dedup = $this->getExceptionFrequencyText($e);
+        if ($this->checkFrequencyMsg($dedup)) {
+            $body = $hide ? $this->formatExceptionBody($e, $data, $hide) : $this->formatException($e, $data);
+            return $this->send($this->summary('异常', $e->getMessage()), 'markdown', $body, $at, $wait, $dedup);
         }
         return false;
+    }
+
+    /** Markdown 正文末尾附灰色的请求追踪号（$hide 含 EXTRA_TRACE 时不附）。 */
+    protected function withFooter(string $markdown, array $hide = []): string
+    {
+        return in_array(self::EXTRA_TRACE, $hide, true) ? $markdown
+            : $markdown . PHP_EOL . PHP_EOL . '<font color=#888888>追踪 ' . $this->getTraceId() . '</font>';
+    }
+
+    /** markdown() 的标题：正文第一行去掉 Markdown 标记（最多 40 字），取不到时为 Markdown。 */
+    protected function titleOf(string $markdown): string
+    {
+        foreach (preg_split('/\R/u', $markdown) ?: [] as $line) {
+            $line = trim((string)preg_replace(['/<[^>]+>/u', '/^\s*(?:#+|>|[-*+]|\d+\.)\s*/u', '/[*_`]+/u'], '', $line));
+            if ($line !== '') {
+                return mb_strlen($line) > 40 ? mb_substr($line, 0, 40) . '…' : $line;
+            }
+        }
+        return 'Markdown';
+    }
+
+    /** 会话列表与通知预览显示的标题：类型加内容开头（单行，最多 40 字）。 */
+    protected function summary(string $type, string $text): string
+    {
+        $text = trim((string)preg_replace('/\s+/u', ' ', $text));
+        return $type . '：' . (mb_strlen($text) > 40 ? mb_substr($text, 0, 40) . '…' : $text);
     }
 
     /**
@@ -350,6 +452,22 @@ LUA;
             self::$lastPruneAt = $now;
         }
         self::$frequencyMsgTime[$msgKey] = $now + ($ttl ?? (int)$this->frequencyMsg);
+    }
+
+    /** 同步发送失败时释放该消息的去重占位，调用方稍后重发不会被去重拦下。 */
+    protected function releaseFrequencyMsg(string $msg): void
+    {
+        if ($this->frequencyMsg <= 0) {
+            return;
+        }
+        unset(self::$frequencyMsgTime[$this->configName . ':' . md5($msg)]);
+        if (self::useCache()) {
+            try {
+                $this->frequencyRedis()->del($this->getFrequencyMsgCacheKey($msg));
+            } catch (\Throwable $e) {
+                self::cacheFailed();
+            }
+        }
     }
 
     protected function frequencyRedis()
@@ -467,42 +585,31 @@ LUA;
      */
     protected function formatNotice(string $notice, $data = [])
     {
-        // 兼容本地进程执行的情况
-        if (Context::has(ServerRequestInterface::class)) {
-            $request = ApplicationContext::getContainer()
-                                         ->get(RequestInterface::class);
-        } elseif (class_exists(WsContext::class) && WsContext::has(ServerRequestInterface::class)) {
-            $request = WsContext::get(ServerRequestInterface::class);
-        } else {
-            $request = null;
-        }
+        return $this->formatNoticeBody($notice, $data);
+    }
 
-        $isLocal = false;
-        if (is_null($request)) {
-            $isLocal = true;
-        } else {
-            $requestUrl = $request->getUri();
-            $method     = $request->getMethod();
-            $params     = $this->toJson($this->getRequestParams($request));
-            $headers    = $this->getHeader($request);
-            $headers    = $this->toJson($headers);
-        }
+    /**
+     * 通知正文：消息内容、数据内容在前，再附请求信息（主机、请求地址、IP、请求头、参数），请求追踪与时间为末尾灰色一行；$hide 中的项不附加。
+     * @param string $notice
+     * @param array $data
+     * @param array $hide self::EXTRA_* 常量
+     * @return string
+     */
+    protected function formatNoticeBody(string $notice, $data, array $hide = []): string
+    {
         $messageBody             = [];
-        $messageBody['通知消息'] = config('app_name') . "({$this->name})-[" . config('app_env') . "]";
-        $messageBody['主机地址'] = $this->getHostIp() . ($isLocal ? '(LOCAL)' : '(REQUEST)');
-        if (!$isLocal) {
-            $messageBody['请求地址'] = "[$method]" . $requestUrl;
-            $messageBody['请求头部'] = $headers;
-            $messageBody['请求参数'] = $params;
-            $messageBody['请求IP']   = $this->getClientIp();
-        }
-        $messageBody['请求追踪'] = $this->getTraceId();
-        $messageBody['消息时间'] = date('Y-m-d H:i:s');
+        $messageBody['通知消息'] = in_array(self::EXTRA_APP, $hide, true) ? '' : $this->appLabel();
         $messageBody['消息内容'] = $notice;
         if (!empty($data)) {
-            $messageBody['数据内容'] = $this->toJson($data);
+            $messageBody['数据内容'] = $this->toJson((array)$data);
         }
-
+        $messageBody += $this->requestContext($hide);
+        if (!in_array(self::EXTRA_TRACE, $hide, true)) {
+            $messageBody['请求追踪'] = $this->getTraceId();
+        }
+        if (!in_array(self::EXTRA_TIME, $hide, true)) {
+            $messageBody['消息时间'] = date('Y-m-d H:i:s');
+        }
         return $this->formatMessage($messageBody, self::MSG_TYPE_NOTICE);
     }
 
@@ -513,58 +620,78 @@ LUA;
      */
     protected function formatException(\Throwable $exception, $data = [])
     {
-        $message = $exception->getMessage();
-        $file    = $exception->getFile();
-        $line    = $exception->getLine();
+        return $this->formatExceptionBody($exception, $data);
+    }
 
-        //兼容 HTTP/WS/LOCAL
+    /**
+     * 异常正文：异常描述、类名、位置、数据内容，再附请求信息与堆栈，请求追踪与时间为末尾灰色一行；$hide 中的项不附加（描述、类名、位置、堆栈始终保留）。
+     * @param \Throwable $exception
+     * @param array $data
+     * @param array $hide self::EXTRA_* 常量
+     * @return string
+     */
+    protected function formatExceptionBody(\Throwable $exception, $data, array $hide = []): string
+    {
+        $messageBody             = [];
+        $messageBody['异常消息'] = in_array(self::EXTRA_APP, $hide, true) ? '' : $this->appLabel();
+        $messageBody['异常描述'] = $exception->getMessage();
+        $messageBody['异常类名'] = get_class($exception);
+        $base = defined('BASE_PATH') ? BASE_PATH : '';
+        $messageBody['异常位置'] = sprintf('%s:%d', str_replace([$base, '\\'], ['', '/'], $exception->getFile()), $exception->getLine());
+        if (!empty($data)) {
+            $messageBody['数据内容'] = $this->toJson((array)$data);
+        }
+        $messageBody += $this->requestContext($hide);
+        $messageBody['堆栈信息'] = str_replace([$base, '\\'], ['', '/'], $exception->getTraceAsString());
+        if (!in_array(self::EXTRA_TRACE, $hide, true)) {
+            $messageBody['请求追踪'] = $this->getTraceId();
+        }
+        if (!in_array(self::EXTRA_TIME, $hide, true)) {
+            $messageBody['异常时间'] = date('Y-m-d H:i:s');
+        }
+        return $this->formatMessage($messageBody, self::MSG_TYPE_EXCEPTION);
+    }
+
+    /** 应用名（机器人名）与环境。 */
+    protected function appLabel(): string
+    {
+        return config('app_name') . "({$this->name}) · " . config('app_env');
+    }
+
+    /**
+     * 请求信息（兼容 HTTP/WS/本地进程）：主机地址，有请求时再加请求地址、IP、请求头、请求参数；$hide 中的项不附加。
+     * @param array $hide self::EXTRA_* 常量
+     * @return array
+     */
+    protected function requestContext(array $hide = []): array
+    {
         if (Context::has(ServerRequestInterface::class)) {
-            $request = ApplicationContext::getContainer()
-                                         ->get(RequestInterface::class);
+            $request = ApplicationContext::getContainer()->get(RequestInterface::class);
         } elseif (class_exists(WsContext::class) && WsContext::has(ServerRequestInterface::class)) {
             $request = WsContext::get(ServerRequestInterface::class);
         } else {
             $request = null;
         }
-
-        $isLocal = false;
-        if (is_null($request)) {
-            $isLocal = true;
-        } else {
-            $requestUrl = $request->getUri();
-            $method     = $request->getMethod();
-            $params     = $this->toJson($this->getRequestParams($request));
-            $headers    = $this->getHeader($request);
-            $headers    = $this->toJson($headers);
+        $show    = static fn (string $item) => !in_array($item, $hide, true);
+        $context = [];
+        if ($show(self::EXTRA_HOST)) {
+            $context['主机地址'] = $this->getHostIp() . (is_null($request) ? '(LOCAL)' : '(REQUEST)');
         }
-
-        $messageBody             = [];
-        $messageBody['异常消息'] = config('app_name') . "({$this->name})-[" . config('app_env') . "]";
-        $messageBody['主机地址'] = $this->getHostIp() . ($isLocal ? '(LOCAL)' : '(REQUEST)');
-        if (!$isLocal) {
-            $messageBody['请求地址'] = "[$method]" . $requestUrl;
-            $messageBody['请求头部'] = $headers;
-            $messageBody['请求参数'] = $params;
-            $messageBody['请求IP']   = $this->getClientIp();
+        if (!is_null($request)) {
+            if ($show(self::EXTRA_URL)) {
+                $context['请求地址'] = '[' . $request->getMethod() . ']' . $request->getUri();
+            }
+            if ($show(self::EXTRA_IP)) {
+                $context['请求IP'] = $this->getClientIp();
+            }
+            if ($show(self::EXTRA_HEADERS)) {
+                $context['请求头部'] = $this->toJson($this->getHeader($request));
+            }
+            if ($show(self::EXTRA_PARAMS)) {
+                $context['请求参数'] = $this->toJson($this->getRequestParams($request));
+            }
         }
-        $messageBody['请求追踪'] = $this->getTraceId();
-        $messageBody['异常时间'] = date('Y-m-d H:i:s');
-        $messageBody['异常类名'] = get_class($exception);
-        $messageBody['异常描述'] = $message;
-        $messageBody['异常位置'] = sprintf('%s:%d', str_replace([BASE_PATH, '\\'], ['', '/'], $file), $line);
-        if (!empty($data)) {
-            $messageBody['数据内容'] = $this->toJson($data);
-        }
-
-        $trace = $exception->getTraceAsString();
-        $trace = str_replace([BASE_PATH, '\\'], ['', '/'], $trace);
-        $trace = explode("\n", $trace);
-        array_unshift($trace, '');
-        if ($trace) {
-            $messageBody['堆栈信息'] = PHP_EOL . '>' . implode(PHP_EOL . '> - ', $trace);
-        }
-
-        return $this->formatMessage($messageBody, self::MSG_TYPE_EXCEPTION);
+        return $context;
     }
 
     /**
@@ -586,7 +713,8 @@ LUA;
      */
     protected function toJson(array $data): string
     {
-        return (string)json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION);
+        //非法 UTF-8 替换为 U+FFFD，避免整条消息编码失败发不出去
+        return (string)json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     /**
@@ -658,31 +786,124 @@ LUA;
     }
 
     /**
+     * 钉钉 Markdown 排版（各组之间用分隔线隔开）：
+     * - 标题（通知蓝、异常红，大号），其下一行灰字为应用与环境；
+     * - 消息内容、异常描述加粗，异常类名与位置为其下一行灰字；
+     * - 数据、请求头、请求参数等 JSON 逐项一行“灰色键　值”；主机、请求地址、IP 合成“请求”一组；
+     * - 堆栈前 STACK_KEEP 帧完整显示，之后连续的 vendor 调用折叠为一行；
+     * - 时间与请求追踪为末尾一行灰色小字。
      * @param array $messageBody
      * @return string
      */
     protected function formatMessage(array $messageBody, $msgType = self::MSG_TYPE_NOTICE)
     {
-        $i = 0;
-        array_walk(
-            $messageBody,
-            function (&$val, $key) use (&$i, $msgType) {
-                if ($i <= 0) {
-                    $color = $msgType == self::MSG_TYPE_EXCEPTION ? 'f00' : '00f';
-                    $val   = sprintf(
-                        '#### **<font color=#' . $color . '>%s::</font>** %s> **%s**',
-                        $key,
-                        PHP_EOL,
-                        $val
-                    );
-                } else {
-                    $val = sprintf('- %s: %s> %s', $key, PHP_EOL, $val);
+        $header  = '';
+        $groups  = [];
+        $request = [];
+        $reqAt   = null;
+        $first   = true;
+        $where   = array_values(array_filter([(string)($messageBody['异常类名'] ?? ''), (string)($messageBody['异常位置'] ?? '')], 'strlen'));
+        foreach ($messageBody as $key => $val) {
+            $val = trim((string)$val);
+            if ($first) {
+                $color  = $msgType == self::MSG_TYPE_EXCEPTION ? '#D93025' : '#1A73E8';
+                $header = '## <font color=' . $color . '>' . $key . '</font>' . ($val === '' ? '' : PHP_EOL . PHP_EOL . $this->grey($val));
+                $first  = false;
+            } elseif (in_array($key, self::FOOTER_KEYS, true) || $val === '') {
+                continue;
+            } elseif ($key === '消息内容' || $key === '异常描述') {
+                $main = str_contains($val, "\n") ? $this->quote($val) : '**' . $val . '**';
+                if ($key === '异常描述' && $where) {
+                    $main .= PHP_EOL . PHP_EOL . $this->grey(implode(' · ', $where));
                 }
-                $i++;
+                $groups[] = $main;
+            } elseif (($key === '异常类名' || $key === '异常位置') && isset($messageBody['异常描述'])) {
+                continue;
+            } elseif (isset(self::REQUEST_KEYS[$key])) {
+                $reqAt ??= count($groups);
+                $groups[$reqAt] = '';
+                $request[] = $this->grey(self::REQUEST_KEYS[$key]) . '　' . $val;
+            } elseif ($key === '堆栈信息') {
+                $groups[] = '**' . self::FIELD_LABELS[$key] . '**' . self::BR . $this->stackList($val);
+            } else {
+                $groups[] = $this->field(self::FIELD_LABELS[$key] ?? (string)$key, $val);
             }
-        );
+        }
+        if ($reqAt !== null) {
+            $groups[$reqAt] = '**请求**' . self::BR . implode(self::BR, $request);
+        }
+        $footer = [];
+        foreach (['消息时间', '异常时间'] as $key) {
+            if (($messageBody[$key] ?? '') !== '') {
+                $footer[] = $messageBody[$key];
+            }
+        }
+        if (($messageBody['请求追踪'] ?? '') !== '') {
+            $footer[] = '追踪 ' . $messageBody['请求追踪'];
+        }
+        $text = implode(self::HR, array_filter(array_merge([$header], $groups), 'strlen'));
+        return $footer ? $text . PHP_EOL . PHP_EOL . $this->grey(implode(' · ', $footer)) : $text;
+    }
 
-        return join(PHP_EOL, $messageBody);
+    /** 灰色文字。 */
+    protected function grey(string $text): string
+    {
+        return '<font color=#888888>' . $text . '</font>';
+    }
+
+    /** 一组内容：JSON 对象或数组逐项一行（“灰色键　值”），多行或较长的文本放引用块，其余为“**名称**　值”。 */
+    protected function field(string $label, string $val): string
+    {
+        $data = ($val[0] ?? '') === '{' || ($val[0] ?? '') === '[' ? json_decode($val, true) : null;
+        if (is_array($data) && $data) {
+            $lines = [];
+            foreach ($data as $k => $v) {
+                $v       = is_array($v) ? $this->toJson($v) : (is_string($v) ? $v : (string)json_encode($v));
+                $v       = trim((string)preg_replace('/\s+/u', ' ', $v));
+                $lines[] = array_is_list($data) ? $v : $this->grey((string)$k) . '　' . $v;
+            }
+            return '**' . $label . '**' . self::BR . implode(self::BR, $lines);
+        }
+        if (str_contains($val, "\n") || mb_strlen($val) > 80) {
+            return '**' . $label . '**' . PHP_EOL . PHP_EOL . $this->quote($val);
+        }
+        return '**' . $label . '**　' . $val;
+    }
+
+    /** 引用块：每个非空行一段。 */
+    protected function quote(string $val): string
+    {
+        $lines = array_filter(array_map('trim', explode("\n", $val)), static fn ($line) => $line !== '');
+        return '> ' . implode(PHP_EOL . '>' . PHP_EOL . '> ', $lines);
+    }
+
+    /** 堆栈：每帧一行，前 STACK_KEEP 帧完整显示，之后连续的 vendor 调用折叠为一行，最多 STACK_LINES 行。 */
+    protected function stackList(string $trace): string
+    {
+        $lines   = [];
+        $skipped = 0;
+        $flush   = function () use (&$lines, &$skipped) {
+            if ($skipped > 0) {
+                $lines[] = $this->grey('… ' . $skipped . ' 层 vendor 调用');
+                $skipped = 0;
+            }
+        };
+        foreach (array_values(array_filter(array_map('trim', explode("\n", $trace)), 'strlen')) as $i => $line) {
+            $line = ltrim((string)preg_replace('/^(#\d+ )\//', '$1', $line));
+            if ($i >= self::STACK_KEEP && preg_match('/^#\d+ (?:\S*\/)?vendor\//', $line)) {
+                ++$skipped;
+                continue;
+            }
+            $flush();
+            $lines[] = $line;
+        }
+        $flush();
+        if (count($lines) > self::STACK_LINES) {
+            $more  = count($lines) - self::STACK_LINES;
+            $lines = array_slice($lines, 0, self::STACK_LINES);
+            $lines[] = $this->grey('… 另有 ' . $more . ' 行');
+        }
+        return implode(self::BR, $lines);
     }
 
     /**
@@ -693,6 +914,24 @@ LUA;
      * @return bool
      */
     protected function ding(string $title, string $type, string $content, array $at = [])
+    {
+        return $this->sendMessage($this->buildMessage($title, $type, $content, $at));
+    }
+
+    /** 默认走 ding（异步，与之前一致）；$wait 为 true 时同步发送并返回钉钉的实际结果，失败时释放去重占位。 */
+    private function send(string $title, string $type, string $content, array $at, bool $wait, string $dedup): bool
+    {
+        if (!$wait) {
+            return (bool)$this->ding($title, $type, $content, $at);
+        }
+        $sent = $this->sendMessageAndWait($this->buildMessage($title, $type, $content, $at));
+        if (!$sent) {
+            $this->releaseFrequencyMsg($dedup);
+        }
+        return $sent;
+    }
+
+    protected function buildMessage(string $title, string $type, string $content, array $at = []): array
     {
         $contentType = 'content';
         if ($type === 'markdown') {
@@ -705,6 +944,17 @@ LUA;
                 $contentType => $content,
             ],
         ];
+        //超出钉钉请求体上限时截断正文，保留末段（请求追踪等）并注明已截断；按编码后的长度逐次收缩（换行、引号编码后变长）
+        for ($i = 0; $i < 5 && strlen($this->toJson($msg)) > self::MAX_BODY_BYTES; $i++) {
+            $text   = (string)$msg[$type][$contentType];
+            $cut    = strrpos($text, PHP_EOL . PHP_EOL);
+            $tail   = $cut !== false && strlen($text) - $cut <= 300 ? substr($text, $cut) : '';
+            //按编码前后的长度比例估算保留的原文字节数（换行、引号编码后变长），每轮多留一些余量
+            $encoded = max(1, strlen($this->toJson([$text])) - 4);
+            $budget  = self::MAX_BODY_BYTES - (strlen($this->toJson($msg)) - $encoded) - strlen($this->toJson([self::TRUNCATED_NOTE . $tail])) - 200 * ($i + 1);
+            $keep    = max(0, (int)floor($budget * strlen($text) / $encoded));
+            $msg[$type][$contentType] = mb_strcut($text, 0, $keep, 'UTF-8') . PHP_EOL . PHP_EOL . self::TRUNCATED_NOTE . $tail;
+        }
         if (!empty($at)) {
             if (isset($at['atMobiles'])) {
                 $msg['at']['atMobiles'] = is_array($at['atMobiles']) ? $at['atMobiles'] : [$at['atMobiles']];
@@ -714,10 +964,11 @@ LUA;
                 $msg['at']['isAtAll'] = $at['isAtAll'] ? true : false;
             }
         }
-        return $this->sendMessage($msg);
+        return $msg;
     }
 
     /**
+     * 异步发送，交出即返回 true。
      * @param array $msg
      */
     protected function sendMessage(array $msg)
@@ -730,18 +981,37 @@ LUA;
         return true;
     }
 
+    /** 在当前协程同步发送，返回钉钉是否确认收到（errcode 为 0）。 */
+    protected function sendMessageAndWait(array $msg): bool
+    {
+        if (Coroutine::inCoroutine()) {
+            return $this->__sendMessage($msg, 0, true);
+        }
+        $sent = false;
+        run(function () use ($msg, &$sent) {
+            $sent = $this->__sendMessage($msg, 0, true);
+        });
+        return $sent;
+    }
+
     /**
+     * 返回钉钉是否确认收到（errcode 为 0）。同步发送（$wait）时所有机器人都在限流直接返回 false，由调用方稍后重发，不排队延迟重发。
      * @param array $msg
+     * @return bool
      */
-    protected function __sendMessage(array $msg, int $attempt = 0)
+    protected function __sendMessage(array $msg, int $attempt = 0, bool $wait = false): bool
     {
         $config = $this->getConfig();
         if (empty($config)) {
+            if ($wait) {
+                $this->logger->error('DingTalk Send Skipped: all robots are rate limited');
+                return false;
+            }
             //所有机器人都满了则延迟发送，最多重发 busyRetries 次
             if ($attempt >= $this->busyRetries) {
                 //不记消息正文：正文可能带业务请求参数（手机号、卡号等）
                 $this->logger->error(sprintf('DingTalk Send Dropped: all robots are rate limited, retried %d times', $attempt));
-                return;
+                return false;
             }
             $this->goRun(
                 function () use ($msg, $attempt) {
@@ -749,26 +1019,36 @@ LUA;
                     $this->__sendMessage($msg, $attempt + 1);
                 }
             );
-            return;
+            return false;
         }
         $timestamp = (string)(time() * 1000);
         $secret    = $config['secret'];
         $token     = $config['token'];
         $sign      = urlencode(base64_encode(hash_hmac('sha256', $timestamp . "\n" . $secret, $secret, true)));
         try {
-            $response = $this->client->post(sprintf($this->gateway, $token, $timestamp, $sign), ['json' => $msg]);
+            //中文不转义（转义后每个汉字占 6 字节，更易超出钉钉的请求体上限）
+            $response = $this->client->post(sprintf($this->gateway, $token, $timestamp, $sign),
+                ['body' => $this->toJson($msg), 'headers' => ['Content-Type' => 'application/json']]);
         } catch (\Throwable $e) {
             //只记异常类名和状态码：Guzzle 的异常消息里带有含 access_token 的完整地址
             $status = method_exists($e, 'getResponse') && $e->getResponse() ? $e->getResponse()->getStatusCode() : 0;
             //不记消息正文：正文可能带业务请求参数（手机号、卡号等）
             $this->logger->error(sprintf('DingTalk Send Error: %s status=%d', get_class($e), $status));
-            return;
+            return false;
         }
         $result    = json_decode((string) $response->getBody(), true);
+        if ((int)($result['errcode'] ?? 0) === self::ERRCODE_TOO_FAST) {
+            //该机器人已被钉钉限流（多个进程或应用共用同一机器人时会超出本进程的计数）：标记 10 分钟不用，换其他机器人重发
+            $this->logger->error('DingTalk Send Fail: robot rate limited by DingTalk, switch to another robot');
+            $this->blockRobot($token);
+            return $this->__sendMessage($msg, $attempt, $wait);
+        }
         if (!isset($result['errcode']) || $result['errcode']) {
             $this->logger->error('DingTalk Send Fail:' . $this->toJson((array)$result));
             $this->logger->error('DingTalk Send Data:' . $this->toJson($msg));
+            return false;
         }
+        return true;
     }
 
     /**
@@ -788,7 +1068,7 @@ LUA;
         $configs = $this->configs;
         shuffle($configs);
         foreach ($configs as $config) {
-            if (!$this->checkFrequencyRobot($config['token'])) {
+            if ($this->isRobotBlocked($config['token']) || !$this->checkFrequencyRobot($config['token'])) {
                 continue;
             }
             return $config;
@@ -847,6 +1127,41 @@ LUA;
         //Redis 不可用:进程内计数,已计入 Redis 的影子次数一并计入额度
         self::$frequencyRunNum[$robot] = $pending + 1;
         return $shadow + self::$frequencyRunNum[$robot] <= $this->frequencyRobot;
+    }
+
+    /** 标记机器人被钉钉限流 ROBOT_BLOCK_SECONDS 秒（进程内，Redis 可用时同步给其他进程）。 */
+    protected function blockRobot(string $robot): void
+    {
+        self::$robotBlockedUntil[$robot] = time() + self::ROBOT_BLOCK_SECONDS;
+        if (self::useCache()) {
+            try {
+                $this->frequencyRedis()->set(self::ROBOT_BLOCK_CACHE_KEY . $robot, '1', ['ex' => self::ROBOT_BLOCK_SECONDS]);
+            } catch (\Throwable $e) {
+                self::cacheFailed();
+            }
+        }
+    }
+
+    /** 机器人是否在钉钉限流期内。 */
+    protected function isRobotBlocked(string $robot): bool
+    {
+        $until = self::$robotBlockedUntil[$robot] ?? 0;
+        if ($until > time()) {
+            return true;
+        }
+        unset(self::$robotBlockedUntil[$robot]);
+        if (self::useCache()) {
+            try {
+                $ttl = (int)$this->frequencyRedis()->ttl(self::ROBOT_BLOCK_CACHE_KEY . $robot);
+                if ($ttl > 0) {
+                    self::$robotBlockedUntil[$robot] = time() + $ttl;
+                    return true;
+                }
+            } catch (\Throwable $e) {
+                self::cacheFailed();
+            }
+        }
+        return false;
     }
 
     protected function getFrequencyRobotCacheKey($robot)

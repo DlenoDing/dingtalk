@@ -24,7 +24,7 @@ abstract class BaseBot
     /**
      * @var array
      */
-    protected $validMethods = ['exception', 'markdown', 'text', 'notice'];
+    protected $validMethods = ['exception', 'markdown', 'markdownWithTitle', 'text', 'notice'];
 
     /**
      * Bot constructor.

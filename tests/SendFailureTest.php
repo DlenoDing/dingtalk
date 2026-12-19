@@ -73,6 +73,22 @@ class SendFailureTest extends TestCase
         $this->assertStringContainsString('DingTalk Send Fail:', $logger->lines[0]);
     }
 
+    /** 同步发送（$wait）返回钉钉的实际结果：errcode 0 才为 true；网络错误、业务错误、全部限流为 false，全部限流时不排队重发。 */
+    public function testWaitReturnsTheActualResult(): void
+    {
+        $req = new Request('POST', 'https://oapi.dingtalk.com/robot/send');
+        [$robot] = $this->robot([new Response(200, [], '{"errcode":0,"errmsg":"ok"}'), new Response(200, [], '{"errcode":310000,"errmsg":"sign not match"}'),
+            new ConnectException('timeout', $req)]);
+        $send = new \ReflectionMethod(Robot::class, '__sendMessage');
+        $msg = ['msgtype' => 'text', 'text' => ['content' => 'x']];
+        $this->assertTrue($send->invoke($robot, $msg, 0, true));
+        $this->assertFalse($send->invoke($robot, $msg, 0, true));
+        $this->assertFalse($send->invoke($robot, $msg, 0, true));
+        [$busy, $logger] = $this->robot([], []);
+        $this->assertFalse($send->invoke($busy, $msg, 0, true));
+        $this->assertSame(['DingTalk Send Skipped: all robots are rate limited'], $logger->lines);
+    }
+
     public function testBusyRetriesAreCapped(): void
     {
         [$robot, $logger] = $this->robot([], []);
