@@ -34,8 +34,8 @@ v3.2.1 起：
 推送 `v*` tag 后，GitHub Actions 会自动创建 GitHub Release，并自动生成发布说明；同名 Release 已存在时跳过。Composer 包版本仍由 Git tag 决定，Packagist 自动收录。
 
 ```bash
-git tag v3.2.1
-git push origin v3.2.1
+git tag v3.2.3
+git push origin v3.2.3
 ```
 
 仅推送 `main` 不会自动生成版本号或触发 Release。本工作流不额外上传构建产物，源码 ZIP 由 GitHub 提供。
@@ -52,7 +52,19 @@ v3.2.2 起（原有调用方式与返回值不变）：
     ```php
     Robot::get('core')->notice('退款失败，请人工核对', $data, [], true, [Robot::EXTRA_HEADERS, Robot::EXTRA_PARAMS]);
     ```
-- 钉钉请求体上限为 20000 字节（超出返回 460101）：请求体改为中文不转义，正文超过上限时截断并注明“已截断”，保留末段（请求追踪等）。
-- 同步发送失败时释放该消息的去重占位，调用方随即重发不会被当作重复拦下；发送成功的消息仍按 `frequency` 去重。
+- 钉钉请求体上限为 20000 字节（超出返回 460101）。请求体中的中文不转义，正文过长时截断并注明“已截断”，尽量保留末段的请求追踪等信息。
+- 同步发送失败时尝试释放该消息的去重占位，发送成功的消息仍按 `frequency` 去重。
 - 钉钉返回 130101（发送太快：单个机器人每分钟超过 20 条，随后限流 10 分钟）时，该机器人标记 10 分钟不用（Redis 可用时同步给其他进程），立即换同组其他机器人重发；同组都被限流时按“所有机器人都在限流”处理。多个进程或应用共用同一机器人、或未配置 Redis 只能按进程计数时，本地计数会低于钉钉的实际计数，靠这一步兜底。
 - 升级注意：继承 `Robot` 并重写 `text`、`markdown`、`notice`、`exception` 的子类，须同步加上 `bool $wait = false, array $hide = []` 两个参数（PHP 要求子类方法兼容父类签名）。受保护的 `ding`、`sendMessage`、`formatNotice`、`formatException`、`formatMessage` 签名不变；`__sendMessage` 改为 `__sendMessage(array $msg, int $attempt = 0, bool $wait = false): bool`，重写它的子类须同步修改；`BaseBot` 可调用方法新增 `markdownWithTitle`；新增受保护的 `formatNoticeBody`、`formatExceptionBody`、`requestContext`（参数 `array $hide = []`）、`appLabel`、`withFooter`、`summary`、`titleOf`、`field`、`quote`、`stackList`、`buildMessage`、`sendMessageAndWait`、`releaseFrequencyMsg`、`blockRobot`、`isRobotBlocked`。
+
+## v3.2.3 发送修复
+
+- 计算请求体长度时计入 `@` 列表。完整 JSON 超过 19000 字节时，组件会缩短正文，为钉钉的 20000 字节上限留出余量。标题和 `@` 列表不会被截断，请控制它们的长度。
+- 同步发送失败时只释放本次发送的去重占位，旧请求失败不会清除新请求的占位。Redis 成功释放占位后，其他进程也能立即重试。Redis 不可用时，本进程仍会清除本次记录，其他进程已缓存的重复记录及 Redis 中未释放的键可能要等到过期。
+- 钉钉返回业务错误时，错误日志只记录错误码，省略响应详情和消息正文。
+
+在已安装依赖的源码仓库中，可使用隔离网络内的临时 Redis（`redis:6379`）运行集成测试。测试模拟发送结果，不向钉钉发送消息。
+
+```bash
+ISOLATED_TEST=1 php tests/integration/frequency.php
+```

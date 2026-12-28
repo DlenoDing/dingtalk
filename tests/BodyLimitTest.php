@@ -30,6 +30,10 @@ class BodyLimitTest extends TestCase
         $size = strlen(json_encode($quoted, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         $this->assertLessThanOrEqual(Robot::MAX_BODY_BYTES, $size);
         $this->assertGreaterThan(Robot::MAX_BODY_BYTES - 1000, $size);
+        $at = ['atUserIds' => array_fill(0, 80, 'example-user-12345678')];
+        $mentioned = $build->invoke($robot, 't', 'text', str_repeat('x', 18800), $at);
+        $this->assertSame($at, $mentioned['at']);
+        $this->assertLessThanOrEqual(Robot::MAX_BODY_BYTES, strlen(json_encode($mentioned, JSON_UNESCAPED_UNICODE)));
         // 非法 UTF-8 不使整条消息编码失败。
         $bad = $build->invoke($robot, 't', 'text', "ok \xff end");
         $this->assertNotSame('', (new \ReflectionMethod(Robot::class, 'toJson'))->invoke($robot, $bad));

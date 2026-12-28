@@ -70,7 +70,7 @@ class SendFailureTest extends TestCase
     {
         [$robot, $logger] = $this->robot([new Response(200, [], '{"errcode":310000,"errmsg":"sign not match"}')]);
         $this->send($robot);
-        $this->assertStringContainsString('DingTalk Send Fail:', $logger->lines[0]);
+        $this->assertSame(['DingTalk Send Fail: errcode=310000'], $logger->lines);
     }
 
     /** 同步发送（$wait）返回钉钉的实际结果：errcode 0 才为 true；网络错误、业务错误、全部限流为 false，全部限流时不排队重发。 */

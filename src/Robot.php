@@ -121,6 +121,9 @@ LUA;
 
     protected static $frequencyMsgTime = [];
 
+    /** 仅本进程放行的消息持有占位标识。 */
+    private static array $frequencyMsgOwners = [];
+
     /**
      * @var string
      */
@@ -396,28 +399,31 @@ LUA;
         $now      = time();
         $cacheKey = $this->getFrequencyMsgCacheKey($msg);
 
-        //本地记录未过期即视为重复(即便 Redis 已恢复也不能提前放行);
+        // 自己放行的记录保持原窗口。其他进程的占位可能已因发送失败被释放，Redis 可用时重新判定。
         //Redis 可用时顺带以剩余 TTL 占位,让其他 worker 在剩余窗口内同样去重
         $localExpireAt = self::$frequencyMsgTime[$msgKey] ?? 0;
-        if ($localExpireAt > $now) {
+        $owner = self::$frequencyMsgOwners[$msgKey] ?? null;
+        if ($localExpireAt > $now && $owner !== null) {
             if (self::useCache()) {
                 try {
-                    $this->frequencyRedis()->set($cacheKey, '1', ['nx', 'ex' => $localExpireAt - $now]);
+                    $this->frequencyRedis()->set($cacheKey, $owner, ['nx', 'ex' => $localExpireAt - $now]);
                 } catch (\Throwable $e) {
                     self::cacheFailed();
                 }
             }
             return false;
         }
-        unset(self::$frequencyMsgTime[$msgKey]);
+        unset(self::$frequencyMsgOwners[$msgKey]);
+        $owner = bin2hex(random_bytes(12));
 
         if (self::useCache()) {
             try {
                 //SET NX EX 原子占位:多 worker 并发上报同一消息时只有一个能写入成功,其余视为重复
                 $redis  = $this->frequencyRedis();
-                $passed = (bool)$redis->set($cacheKey, '1', ['nx', 'ex' => (int)$this->frequencyMsg]);
+                $passed = (bool)$redis->set($cacheKey, $owner, ['nx', 'ex' => (int)$this->frequencyMsg]);
                 if ($passed) {
                     $this->rememberFrequencyMsg($msgKey, time());
+                    self::$frequencyMsgOwners[$msgKey] = $owner;
                     return true;
                 }
                 //Redis 判定重复(可能由其他 worker 写入):以键的剩余 TTL 记录"拒绝影子",
@@ -436,8 +442,12 @@ LUA;
             }
         }
 
-        //Redis 不可用(无论熔断由哪条路径打开):进程内去重,记录本条消息自身的过期时间(各分组窗口独立)
+        // Redis 不可用时，其他进程的有效占位仍然参与本地去重。
+        if ($localExpireAt > $now) {
+            return false;
+        }
         $this->rememberFrequencyMsg($msgKey, time());
+        self::$frequencyMsgOwners[$msgKey] = $owner;
         return true;
     }
 
@@ -457,13 +467,21 @@ LUA;
     /** 同步发送失败时释放该消息的去重占位，调用方稍后重发不会被去重拦下。 */
     protected function releaseFrequencyMsg(string $msg): void
     {
-        if ($this->frequencyMsg <= 0) {
+        $key = $this->configName . ':' . md5($msg);
+        $owner = self::$frequencyMsgOwners[$key] ?? null;
+        if ($owner === null) {
             return;
         }
-        unset(self::$frequencyMsgTime[$this->configName . ':' . md5($msg)]);
+        unset(self::$frequencyMsgTime[$key], self::$frequencyMsgOwners[$key]);
         if (self::useCache()) {
             try {
-                $this->frequencyRedis()->del($this->getFrequencyMsgCacheKey($msg));
+                // SET 会按连接配置序列化、压缩，EVAL 的参数需显式使用相同编码。
+                $redis = $this->frequencyRedis();
+                $redis->eval(
+                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end return 0',
+                    [$this->getFrequencyMsgCacheKey($msg), $redis->_pack($owner)],
+                    1
+                );
             } catch (\Throwable $e) {
                 self::cacheFailed();
             }
@@ -573,7 +591,7 @@ LUA;
         $now = time();
         foreach (self::$frequencyMsgTime as $k => $expireAt) {
             if ($expireAt <= $now) {
-                unset(self::$frequencyMsgTime[$k]);
+                unset(self::$frequencyMsgTime[$k], self::$frequencyMsgOwners[$k]);
             }
         }
     }
@@ -924,8 +942,10 @@ LUA;
         if (!$wait) {
             return (bool)$this->ding($title, $type, $content, $at);
         }
+        $key = $this->configName . ':' . md5($dedup);
+        $owner = self::$frequencyMsgOwners[$key] ?? null;
         $sent = $this->sendMessageAndWait($this->buildMessage($title, $type, $content, $at));
-        if (!$sent) {
+        if (!$sent && $owner !== null && $owner === (self::$frequencyMsgOwners[$key] ?? null)) {
             $this->releaseFrequencyMsg($dedup);
         }
         return $sent;
@@ -944,6 +964,15 @@ LUA;
                 $contentType => $content,
             ],
         ];
+        if (!empty($at)) {
+            if (isset($at['atMobiles'])) {
+                $msg['at']['atMobiles'] = is_array($at['atMobiles']) ? $at['atMobiles'] : [$at['atMobiles']];
+            } elseif (isset($at['atUserIds'])) {
+                $msg['at']['atUserIds'] = is_array($at['atUserIds']) ? $at['atUserIds'] : [$at['atUserIds']];
+            } elseif (isset($at['isAtAll'])) {
+                $msg['at']['isAtAll'] = $at['isAtAll'] ? true : false;
+            }
+        }
         //超出钉钉请求体上限时截断正文，保留末段（请求追踪等）并注明已截断；按编码后的长度逐次收缩（换行、引号编码后变长）
         for ($i = 0; $i < 5 && strlen($this->toJson($msg)) > self::MAX_BODY_BYTES; $i++) {
             $text   = (string)$msg[$type][$contentType];
@@ -954,15 +983,6 @@ LUA;
             $budget  = self::MAX_BODY_BYTES - (strlen($this->toJson($msg)) - $encoded) - strlen($this->toJson([self::TRUNCATED_NOTE . $tail])) - 200 * ($i + 1);
             $keep    = max(0, (int)floor($budget * strlen($text) / $encoded));
             $msg[$type][$contentType] = mb_strcut($text, 0, $keep, 'UTF-8') . PHP_EOL . PHP_EOL . self::TRUNCATED_NOTE . $tail;
-        }
-        if (!empty($at)) {
-            if (isset($at['atMobiles'])) {
-                $msg['at']['atMobiles'] = is_array($at['atMobiles']) ? $at['atMobiles'] : [$at['atMobiles']];
-            } elseif (isset($at['atUserIds'])) {
-                $msg['at']['atUserIds'] = is_array($at['atUserIds']) ? $at['atUserIds'] : [$at['atUserIds']];
-            } elseif (isset($at['isAtAll'])) {
-                $msg['at']['isAtAll'] = $at['isAtAll'] ? true : false;
-            }
         }
         return $msg;
     }
@@ -1044,8 +1064,7 @@ LUA;
             return $this->__sendMessage($msg, $attempt, $wait);
         }
         if (!isset($result['errcode']) || $result['errcode']) {
-            $this->logger->error('DingTalk Send Fail:' . $this->toJson((array)$result));
-            $this->logger->error('DingTalk Send Data:' . $this->toJson($msg));
+            $this->logger->error('DingTalk Send Fail: errcode=' . ($result['errcode'] ?? 'unknown'));
             return false;
         }
         return true;

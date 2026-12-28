@@ -43,6 +43,14 @@ class FrequencyCacheTest extends TestCase
                 if ($this->partialFails('eval')) {
                     throw new \RuntimeException('redis connection lost');
                 }
+                if (count($args) === 2) {
+                    [$key, $owner] = $args;
+                    if (($this->store[$key] ?? null) !== $owner) {
+                        return 0;
+                    }
+                    unset($this->store[$key], $this->ttl[$key]);
+                    return 1;
+                }
                 [$key, $ttl, $incr] = $args;
                 $this->store[$key] = (int)($this->store[$key] ?? 0) + (int)$incr;
                 $this->ttl[$key] ??= (int)$ttl;
@@ -92,7 +100,7 @@ class FrequencyCacheTest extends TestCase
                 if (in_array('nx', $options, true) && isset($this->store[$key])) {
                     return false;
                 }
-                $this->store[$key] = $value;
+                $this->store[$key] = serialize($value);
                 if (isset($options['ex'])) {
                     $this->ttl[$key] = (int)$options['ex'];
                 }
@@ -113,6 +121,7 @@ class FrequencyCacheTest extends TestCase
         //RedisFactory::get() 声明返回 RedisProxy,用 mock 代理把 set 委托给上面的假 Redis
         $proxy = Mockery::mock(RedisProxy::class);
         $proxy->shouldReceive('set')->andReturnUsing(fn (...$args) => $this->redis->set(...$args));
+        $proxy->shouldReceive('_pack')->andReturnUsing('serialize');
         $proxy->shouldReceive('eval')->andReturnUsing(fn (...$args) => $this->redis->eval(...$args));
         $proxy->shouldReceive('ttl')->andReturnUsing(fn (...$args) => $this->redis->ttl(...$args));
         $factory = Mockery::mock(RedisFactory::class);
@@ -141,6 +150,7 @@ class FrequencyCacheTest extends TestCase
         $this->setStatic('cacheRetryAt', 0);
         $this->setStatic('lastPruneAt', 0);
         $this->setStatic('frequencyMsgTime', []);
+        $this->setStatic('frequencyMsgOwners', []);
         $this->setStatic('frequencyRunNum', []);
         $this->setStatic('frequencyRunTime', []);
         $this->setStatic('frequencyRunShadow', []);
@@ -191,6 +201,51 @@ class FrequencyCacheTest extends TestCase
         self::assertSame(['nx', 'ex' => 60], $this->redis->calls[0][1]);
     }
 
+    public function testRetryAfterAnotherWorkerReleasedItsReservation(): void
+    {
+        $robot = $this->robot();
+        $key = Robot::FREQUENCY_MSG_CACHE_KEY . 'test:' . md5('retry');
+        $this->redis->store[$key] = 'other';
+        $this->redis->ttl[$key] = 40;
+        self::assertFalse($this->check($robot, 'retry'));
+        unset($this->redis->store[$key]);
+        self::assertTrue($this->check($robot, 'retry'));
+        self::assertFalse($this->check($robot, 'retry'));
+
+        $release = new \ReflectionMethod(Robot::class, 'releaseFrequencyMsg');
+        $release->invoke($robot, 'retry');
+        self::assertArrayNotHasKey($key, $this->redis->store);
+        self::assertTrue($this->check($robot, 'retry'));
+        $this->redis->store[$key] = 'new-owner';
+        $release->invoke($robot, 'retry');
+        self::assertSame('new-owner', $this->redis->store[$key]);
+    }
+
+    public function testExpiredSendCannotReleaseTheNewSendInTheSameWorker(): void
+    {
+        $robot = new class extends Robot {
+            public function __construct()
+            {
+                $this->enable = true;
+                $this->frequencyMsg = 60;
+                $this->configName = 'test';
+            }
+
+            protected function sendMessageAndWait(array $msg): bool
+            {
+                // 发送等待期间，旧窗口已过期，另一协程占用新窗口。
+                self::$frequencyMsgTime['test:' . md5('retry')] = time() - 1;
+                $this->checkFrequencyMsg('retry');
+                return false;
+            }
+        };
+        $key = Robot::FREQUENCY_MSG_CACHE_KEY . 'test:' . md5('retry');
+        $this->redis->down = true;
+        self::assertFalse($robot->text('retry', [], true, [Robot::EXTRA_TRACE]));
+        self::assertFalse($this->check($robot, 'retry'));
+        self::assertArrayNotHasKey($key, $this->redis->store);
+    }
+
     public function testRedisFailureFallsBackToMemoryAndRetriesAfterBreaker(): void
     {
         $robot = $this->robot();
@@ -208,7 +263,7 @@ class FrequencyCacheTest extends TestCase
         $this->setStatic('cacheRetryAt', time() - 1);
         self::assertTrue($this->check($robot, 'after-recover'));
         self::assertFalse($this->check($robot, 'after-recover'));
-        self::assertSame('1', $this->redis->store[array_key_last($this->redis->store)]);
+        self::assertNotEmpty($this->redis->store[array_key_last($this->redis->store)]);
     }
 
     public function testLocalRecordStillSuppressesAfterBreakerRecovers(): void
